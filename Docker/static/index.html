@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WSL Docker</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="top">
+      <div class="brand">
+        <div class="logo" aria-hidden="true"><span></span><span></span><span></span></div>
+        <div>
+          <h1>WSL Docker</h1>
+          <p id="engine-line">正在连接本机 WSL…</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span id="updated"></span>
+        <button type="button" id="deploy-open" class="btn primary">部署</button>
+        <button type="button" id="refresh-btn" class="btn">刷新</button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner" hidden></div>
+    <section class="metrics" id="metrics" aria-live="polite"></section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab on" id="tab-containers" data-tab="containers" role="tab" aria-selected="true">容器</button>
+          <button type="button" class="tab" id="tab-images" data-tab="images" role="tab" aria-selected="false">镜像</button>
+          <button type="button" class="tab" id="tab-deploy" data-tab="deploy" role="tab" aria-selected="false">部署</button>
+        </div>
+        <div class="tools">
+          <div class="filters" id="filters">
+            <button type="button" class="chip on" data-filter="all">全部</button>
+            <button type="button" class="chip" data-filter="running">运行中</button>
+            <button type="button" class="chip" data-filter="stopped">未运行</button>
+          </div>
+          <label class="search">
+            <span class="sr">搜索</span>
+            <input id="search" type="search" placeholder="搜索名称、镜像或端口" autocomplete="off" />
+          </label>
+        </div>
+      </div>
+      <div id="list" class="list">
+        <div class="empty"><strong>正在读取 WSL 中的 Docker…</strong></div>
+      </div>
+      <form id="deploy" class="deploy" hidden>
+        <div class="form-grid">
+          <label class="field">镜像
+            <input id="deploy-image" name="image" list="image-list" required placeholder="nginx:1.27，或选择已有镜像" autocomplete="off" spellcheck="false" />
+            <datalist id="image-list"></datalist>
+          </label>
+          <label class="field">容器名称
+            <input id="deploy-name" name="name" required placeholder="例如 web" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">重启策略
+            <select id="deploy-restart" name="restart">
+              <option value="unless-stopped">除非手动停止</option>
+              <option value="always">总是重启</option>
+              <option value="on-failure">失败时重启</option>
+              <option value="no">不自动重启</option>
+            </select>
+          </label>
+        </div>
+        <label class="check">
+          <input id="deploy-pull" type="checkbox" />
+          启动前先拉取镜像
+        </label>
+        <p class="hint">本地还没有的镜像，启动时也会自动拉取。勾选后会先更新到仓库里的版本。</p>
+
+        <section class="deploy-block">
+          <div class="block-head">
+            <h3>端口</h3>
+            <button type="button" class="btn" data-add="port">添加端口</button>
+          </div>
+          <div id="deploy-ports"></div>
+        </section>
+        <section class="deploy-block">
+          <div class="block-head">
+            <h3>环境变量</h3>
+            <button type="button" class="btn" data-add="env">添加变量</button>
+          </div>
+          <div id="deploy-env"></div>
+        </section>
+        <section class="deploy-block">
+          <div class="block-head">
+            <h3>数据卷</h3>
+            <button type="button" class="btn" data-add="volume">添加数据卷</button>
+          </div>
+          <div id="deploy-volumes"></div>
+          <p class="hint">来源填卷名（如 app-data）或 WSL 里的绝对路径（如 /home/user/data）。容器内路径也要是绝对路径。</p>
+        </section>
+        <label class="field command-field">启动命令
+          <input id="deploy-command" placeholder="留空则使用镜像自带命令" autocomplete="off" spellcheck="false" />
+        </label>
+        <p id="deploy-error" class="form-error" hidden></p>
+        <div class="deploy-actions">
+          <button type="submit" class="btn primary" id="deploy-submit">部署并启动</button>
+        </div>
+      </form>
+    </section>
+
+    <footer id="foot" class="foot">仅监听 127.0.0.1，操作的是本机 WSL 里的 Docker。</footer>
+  </div>
+
+  <div id="toast" class="toast" role="status"></div>
+
+  <dialog id="confirm-dialog">
+    <form method="dialog">
+      <h3 id="confirm-title"></h3>
+      <p id="confirm-body"></p>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn">取消</button>
+        <button type="submit" value="ok" class="btn danger" id="confirm-ok">确认</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="logs-dialog">
+    <form method="dialog">
+      <div class="dialog-head">
+        <div>
+          <h3 id="logs-title">日志</h3>
+          <p id="logs-sub" class="dialog-sub"></p>
+        </div>
+        <button type="submit" value="close" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+      <pre id="logs-body">正在读取…</pre>
+      <div class="dialog-actions">
+        <button type="button" id="logs-refresh" class="btn">重新读取</button>
+        <button type="button" id="logs-copy" class="btn">复制</button>
+        <button type="submit" value="close" class="btn">关闭</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="detail-dialog">
+    <form method="dialog">
+      <div class="dialog-head">
+        <div>
+          <h3 id="detail-title">容器详情</h3>
+          <p id="detail-sub" class="dialog-sub"></p>
+        </div>
+        <button type="submit" value="close" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+      <div id="detail-body" class="detail-body"></div>
+      <div class="dialog-actions">
+        <button type="submit" value="close" class="btn">关闭</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>
