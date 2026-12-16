@@ -25,6 +25,7 @@
     </header>
 
     <div id="banner" class="banner" hidden></div>
+    <div id="alerts" class="alerts" hidden></div>
     <section class="metrics" id="metrics" aria-live="polite"></section>
 
     <section class="panel">
@@ -32,6 +33,7 @@
         <div class="tabs" role="tablist">
           <button type="button" class="tab on" id="tab-containers" data-tab="containers" role="tab" aria-selected="true">容器</button>
           <button type="button" class="tab" id="tab-images" data-tab="images" role="tab" aria-selected="false">镜像</button>
+          <button type="button" class="tab" id="tab-volumes" data-tab="volumes" role="tab" aria-selected="false">数据卷</button>
           <button type="button" class="tab" id="tab-deploy" data-tab="deploy" role="tab" aria-selected="false">部署</button>
         </div>
         <div class="tools">
@@ -67,11 +69,15 @@
             </select>
           </label>
         </div>
+        <label class="field mirror-field">拉取镜像源
+          <select id="deploy-mirror"></select>
+        </label>
+        <p id="deploy-mirror-preview" class="hint"></p>
         <label class="check">
           <input id="deploy-pull" type="checkbox" />
           启动前先拉取镜像
         </label>
-        <p class="hint">本地还没有的镜像，启动时也会自动拉取。勾选后会先更新到仓库里的版本。</p>
+        <p class="hint">镜像源会改写 Docker Hub 上的名字，例如 nginx:1.27 会变成 docker.1ms.run/library/nginx:1.27。已经写了 ghcr.io 这类地址的保持原样。本地没有这个镜像时，启动也会按改写后的地址拉取；勾选上面一项可以看到拉取进度。</p>
 
         <section class="deploy-block">
           <div class="block-head">
@@ -98,6 +104,10 @@
         <label class="field command-field">启动命令
           <input id="deploy-command" placeholder="留空则使用镜像自带命令" autocomplete="off" spellcheck="false" />
         </label>
+        <div id="deploy-progress" class="progress" hidden>
+          <div id="deploy-progress-label" class="progress-label">正在部署…</div>
+          <div class="progress-track"><div id="deploy-progress-bar"></div></div>
+        </div>
         <p id="deploy-error" class="form-error" hidden></p>
         <div class="deploy-actions">
           <button type="submit" class="btn primary" id="deploy-submit">部署并启动</button>
@@ -132,6 +142,7 @@
       </div>
       <pre id="logs-body">正在读取…</pre>
       <div class="dialog-actions">
+        <label class="check logs-follow"><input id="logs-follow" type="checkbox" checked />跟随最新</label>
         <button type="button" id="logs-refresh" class="btn">重新读取</button>
         <button type="button" id="logs-copy" class="btn">复制</button>
         <button type="submit" value="close" class="btn">关闭</button>
@@ -150,6 +161,7 @@
       </div>
       <div id="detail-body" class="detail-body"></div>
       <div class="dialog-actions">
+        <button type="button" id="detail-redeploy" class="btn primary">按此配置部署</button>
         <button type="submit" value="close" class="btn">关闭</button>
       </div>
     </form>

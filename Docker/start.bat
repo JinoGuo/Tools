@@ -9,6 +9,6 @@ if %errorlevel%==0 (
   exit /b 0
 )
 echo 正在启动 %URL%
-start "WSL Docker" cmd /k python server.py
+start "WSL Docker" cmd /k "cd /d %~dp0 && uv run python server.py"
 timeout /t 1 /nobreak >nul
 start "" %URL%

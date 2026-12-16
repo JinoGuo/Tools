@@ -1,11 +1,22 @@
+const STATE_KEY = "wsl-docker-states";
+const ALERT_KEY = "wsl-docker-alerts";
+
 const state = {
   snapshot: null,
   stats: new Map(),
+  volumes: [],
+  volumeError: "",
   tab: "containers",
   filter: "all",
   query: "",
   pending: new Map(),
   logsId: "",
+  logsTimer: 0,
+  detailId: "",
+  knownStates: null,
+  alerts: [],
+  quietIds: new Set(),
+  quietNames: new Set(),
 };
 
 const STATE_LABEL = {
@@ -36,6 +47,22 @@ const ACTION_DONE = {
   restart: "容器已重启",
   remove: "容器已删除",
 };
+
+const MIRROR_KEY = "wsl-docker-mirror";
+const MIRRORS = [
+  { id: "1ms", label: "毫秒镜像", host: "docker.1ms.run" },
+  { id: "1panel", label: "1Panel", host: "docker.1panel.live" },
+  { id: "daocloud", label: "DaoCloud", host: "docker.m.daocloud.io" },
+  { id: "xuanyuan", label: "轩辕镜像", host: "docker.xuanyuan.me" },
+  { id: "rat", label: "耗子面板", host: "hub.rat.dev" },
+  { id: "hub", label: "Docker Hub（官方）", host: "" },
+];
+const OFFICIAL_REGISTRIES = new Set([
+  "docker.io",
+  "index.docker.io",
+  "registry-1.docker.io",
+  "registry.hub.docker.com",
+]);
 
 const listEl = document.getElementById("list");
 const metricsEl = document.getElementById("metrics");
@@ -134,8 +161,10 @@ function renderMeta() {
   const images = data.images || [];
   document.getElementById("tab-containers").textContent = `容器 ${containers.length}`;
   document.getElementById("tab-images").textContent = `镜像 ${images.length}`;
+  document.getElementById("tab-volumes").textContent = state.volumes.length ? `数据卷 ${state.volumes.length}` : "数据卷";
   document.getElementById("filters").hidden = state.tab !== "containers";
   document.querySelector(".search").hidden = state.tab === "deploy";
+  document.getElementById("search").placeholder = state.tab === "volumes" ? "搜索卷名或容器" : "搜索名称、镜像或端口";
 }
 
 function renderMetrics() {
@@ -326,6 +355,58 @@ function refreshImageOptions() {
   list.replaceChildren(...options.map((value) => el("option", { value })));
 }
 
+function renderVolumes() {
+  if (state.volumeLoading && !state.volumes.length) {
+    listEl.replaceChildren(el("div", { class: "empty" }, [el("strong", {}, ["正在读取数据卷…"])]));
+    return;
+  }
+  const query = state.query.trim().toLowerCase();
+  const volumes = (state.volumes || []).filter((volume) => {
+    if (!query) return true;
+    const users = volume.containers.map((item) => item.name).join(" ");
+    return `${volume.name} ${users}`.toLowerCase().includes(query);
+  });
+  if (state.volumeError) {
+    listEl.replaceChildren(el("div", { class: "empty" }, [
+      el("strong", {}, ["没有读到数据卷"]),
+      el("p", {}, [state.volumeError]),
+    ]));
+    return;
+  }
+  if (!volumes.length) {
+    listEl.replaceChildren(el("div", { class: "empty" }, [
+      el("strong", {}, [state.volumes.length ? "没有匹配的数据卷" : "还没有数据卷"]),
+      el("p", {}, [state.volumes.length ? "换一个关键词再试。" : "容器挂载命名卷之后，会列在这里。"]),
+    ]));
+    return;
+  }
+  const table = el("table");
+  table.append(el("thead", {}, [
+    el("tr", {}, ["名称", "大小", "使用者", "驱动", ""].map((text) => el("th", {}, [text]))),
+  ]));
+  const body = el("tbody");
+  for (const volume of volumes) {
+    const label = volume.anonymous ? `${volume.name.slice(0, 12)}…` : volume.name;
+    const users = volume.containers.length
+      ? volume.containers.map((item) => item.name || item.id).join("、")
+      : "未使用";
+    const remove = actionButton("删除", "remove-volume", volume.name, "danger");
+    if (volume.inUse) {
+      remove.disabled = true;
+      remove.title = "正在被容器使用";
+    }
+    body.append(el("tr", {}, [
+      el("td", { class: "vol-name", title: volume.name }, [label]),
+      el("td", {}, [volume.size]),
+      el("td", {}, [users]),
+      el("td", {}, [volume.driver || "local"]),
+      el("td", {}, [el("div", { class: "row-actions" }, [remove])]),
+    ]));
+  }
+  table.append(body);
+  listEl.replaceChildren(el("div", { class: "table-wrap" }, [table]));
+}
+
 function render() {
   renderMeta();
   renderMetrics();
@@ -337,6 +418,7 @@ function render() {
     return;
   }
   if (state.tab === "images") renderImages();
+  else if (state.tab === "volumes") renderVolumes();
   else renderContainers();
 }
 
@@ -347,10 +429,90 @@ function setTab(name) {
     tab.classList.toggle("on", selected);
     tab.setAttribute("aria-selected", selected ? "true" : "false");
   }
+  if (name === "volumes") loadVolumes(true);
   render();
 }
 
+function persistWatch() {
+  sessionStorage.setItem(STATE_KEY, JSON.stringify(state.knownStates || {}));
+  sessionStorage.setItem(ALERT_KEY, JSON.stringify(state.alerts));
+}
+
+function noticeStateChanges(containers) {
+  const next = {};
+  for (const container of containers) {
+    next[container.id] = { name: container.name, state: container.state };
+  }
+  const previous = state.knownStates;
+  if (previous) {
+    for (const container of containers) {
+      const old = previous[container.id];
+      if (!old || old.state !== "running" || container.state === "running") continue;
+      if (state.quietIds.has(container.id) || state.quietNames.has(container.name)) continue;
+      pushAlert(container.id, container.name, container.state);
+    }
+    for (const [id, old] of Object.entries(previous)) {
+      if (next[id] || old.state !== "running") continue;
+      if (state.quietIds.has(id) || state.quietNames.has(old.name)) continue;
+      pushAlert(id, old.name, "removed");
+    }
+  }
+  for (const id of [...state.quietIds]) {
+    const current = next[id];
+    if (!current || current.state !== "running") state.quietIds.delete(id);
+  }
+  for (const name of [...state.quietNames]) {
+    const running = Object.values(next).some((item) => item.name === name && item.state === "running");
+    const present = Object.values(next).some((item) => item.name === name);
+    if (!present || running) state.quietNames.delete(name);
+  }
+  state.knownStates = next;
+  persistWatch();
+}
+
+function pushAlert(id, name, containerState) {
+  const key = `${id}:${containerState}:${Date.now()}`;
+  state.alerts.unshift({ key, id, name, state: containerState });
+  state.alerts = state.alerts.slice(0, 8);
+  renderAlerts();
+}
+
+function renderAlerts() {
+  const root = document.getElementById("alerts");
+  root.replaceChildren();
+  if (!state.alerts.length) {
+    root.hidden = true;
+    return;
+  }
+  root.hidden = false;
+  for (const item of state.alerts) {
+    const text = item.state === "removed"
+      ? `${item.name} 已从列表中消失。`
+      : `${item.name} 不再运行，当前状态是${STATE_LABEL[item.state] || "已停止"}。`;
+    root.append(el("div", { class: "alert" }, [
+      el("span", {}, [text]),
+      el("button", { type: "button", class: "btn", "data-dismiss": item.key }, ["知道了"]),
+    ]));
+  }
+}
+
+async function loadVolumes(shouldRender = true) {
+  state.volumeLoading = true;
+  if (shouldRender && state.tab === "volumes") render();
+  try {
+    const data = await api("/api/volumes");
+    state.volumes = data.volumes || [];
+    state.volumeError = "";
+  } catch (error) {
+    state.volumeError = error.message || "无法读取数据卷";
+  } finally {
+    state.volumeLoading = false;
+  }
+  if (shouldRender && state.tab === "volumes") render();
+}
+
 function openDeploy(image) {
+  clearDeployForm();
   if (image) document.getElementById("deploy-image").value = image;
   setTab("deploy");
   document.getElementById("deploy-name").focus();
@@ -373,6 +535,8 @@ async function loadSnapshot() {
   try {
     state.snapshot = await api("/api/snapshot");
     hideBanner();
+    noticeStateChanges(state.snapshot.containers || []);
+    if (state.tab === "volumes") await loadVolumes(false);
     render();
   } catch (error) {
     showBanner(error.message || "无法连接 WSL 中的 Docker。请确认发行版正在运行。");
@@ -416,6 +580,8 @@ async function runAction(action, id) {
     if (!accepted) return;
   }
   state.pending.set(id, action);
+  state.quietIds.add(id);
+  if (container?.name) state.quietNames.add(container.name);
   render();
   try {
     await api(`/api/containers/${id}/${action}`, { method: "POST" });
@@ -453,26 +619,43 @@ async function removeImage(id) {
   }
 }
 
-async function loadLogs(id) {
+async function loadLogs(id, silent = false) {
   const pre = document.getElementById("logs-body");
-  pre.textContent = "正在读取…";
+  const follow = document.getElementById("logs-follow").checked;
+  const nearBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 48;
+  const previousScroll = pre.scrollTop;
+  if (!silent) pre.textContent = "正在读取…";
   try {
     const data = await api(`/api/containers/${id}/logs?tail=300`);
     pre.textContent = data.text?.trim() ? data.text : "这个容器还没有日志。";
-    pre.scrollTop = pre.scrollHeight;
+    if (follow && (nearBottom || !silent)) pre.scrollTop = pre.scrollHeight;
+    else pre.scrollTop = previousScroll;
   } catch (error) {
-    pre.textContent = shortText(error.message);
+    if (!silent) pre.textContent = shortText(error.message);
   }
+}
+
+function stopLogFollow() {
+  clearInterval(state.logsTimer);
+  state.logsTimer = 0;
 }
 
 function openLogs(id) {
   const container = containerById(id);
   state.logsId = id;
   document.getElementById("logs-title").textContent = `${container?.name || id} 的日志`;
-  document.getElementById("logs-sub").textContent = "最近 300 行";
+  document.getElementById("logs-sub").textContent = "每 2 秒读取最近 300 行";
   const dialog = document.getElementById("logs-dialog");
   if (!dialog.open) dialog.showModal();
   loadLogs(id);
+  stopLogFollow();
+  state.logsTimer = setInterval(() => {
+    if (!dialog.open || state.logsId !== id) {
+      stopLogFollow();
+      return;
+    }
+    loadLogs(id, true);
+  }, 2000);
 }
 
 function commandText(detail) {
@@ -533,6 +716,7 @@ function fillDetail(detail) {
 }
 
 async function openDetail(id) {
+  state.detailId = id;
   const container = containerById(id);
   document.getElementById("detail-title").textContent = container?.name || "容器详情";
   document.getElementById("detail-sub").textContent = container?.image || "";
@@ -562,7 +746,7 @@ function removeRowButton() {
 }
 
 function addPortRow() {
-  document.getElementById("deploy-ports").append(el("div", { class: "pair ports" }, [
+  const row = el("div", { class: "pair ports" }, [
     fieldInput("主机端口", "host"),
     fieldInput("容器端口", "container"),
     el("select", { "data-field": "protocol" }, [
@@ -570,23 +754,155 @@ function addPortRow() {
       el("option", { value: "udp" }, ["udp"]),
     ]),
     removeRowButton(),
-  ]));
+  ]);
+  document.getElementById("deploy-ports").append(row);
+  return row;
 }
 
 function addEnvRow() {
-  document.getElementById("deploy-env").append(el("div", { class: "pair env" }, [
+  const row = el("div", { class: "pair env" }, [
     fieldInput("名称，如 TZ", "key"),
     fieldInput("值", "value"),
     removeRowButton(),
-  ]));
+  ]);
+  document.getElementById("deploy-env").append(row);
+  return row;
 }
 
 function addVolumeRow() {
-  document.getElementById("deploy-volumes").append(el("div", { class: "pair volume" }, [
+  const row = el("div", { class: "pair volume" }, [
     fieldInput("卷名或 WSL 路径", "source"),
     fieldInput("容器内路径，如 /data", "target"),
     removeRowButton(),
-  ]));
+  ]);
+  document.getElementById("deploy-volumes").append(row);
+  return row;
+}
+
+function fillRow(row, values) {
+  for (const [field, value] of Object.entries(values)) {
+    const input = row.querySelector(`[data-field="${field}"]`);
+    if (input) input.value = value ?? "";
+  }
+}
+
+function replaceRows(containerId, items, addRow) {
+  document.getElementById(containerId).replaceChildren();
+  if (!items.length) {
+    addRow();
+    return;
+  }
+  for (const item of items) fillRow(addRow(), item);
+}
+
+function hideDeployProgress() {
+  const box = document.getElementById("deploy-progress");
+  box.hidden = true;
+  document.getElementById("deploy-progress-bar").classList.remove("indeterminate");
+  document.getElementById("deploy-progress-bar").style.width = "0";
+}
+
+function showDeployProgress(message, percent) {
+  const box = document.getElementById("deploy-progress");
+  const bar = document.getElementById("deploy-progress-bar");
+  box.hidden = false;
+  document.getElementById("deploy-progress-label").textContent = message || "正在部署…";
+  if (percent == null) {
+    bar.classList.add("indeterminate");
+    bar.style.width = "";
+  } else {
+    bar.classList.remove("indeterminate");
+    bar.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+  }
+}
+
+function splitImageRef(image) {
+  let suffix = "";
+  let name = image.trim();
+  const slash = name.lastIndexOf("/");
+  const tail = name.slice(slash + 1);
+  const colon = tail.lastIndexOf(":");
+  if (colon >= 0) {
+    suffix = tail.slice(colon);
+    name = name.slice(0, name.length - suffix.length);
+  }
+  const head = name.split("/")[0];
+  if (head && name.includes("/") && (head.includes(".") || head.includes(":") || head === "localhost")) {
+    return { registry: head, path: name.slice(head.length + 1), suffix };
+  }
+  return { registry: "", path: name, suffix };
+}
+
+function applyMirror(image, mirrorId) {
+  const mirror = MIRRORS.find((item) => item.id === mirrorId) || MIRRORS[0];
+  const { registry, path, suffix } = splitImageRef(image);
+  const knownHost = MIRRORS.some((item) => item.host && item.host === registry);
+  if (registry && !knownHost && !OFFICIAL_REGISTRIES.has(registry)) return image.trim();
+  if (!path) return image.trim();
+  if (!mirror.host) {
+    const shortPath = path.startsWith("library/") ? path.slice("library/".length) : path;
+    return shortPath + suffix;
+  }
+  const repo = path.includes("/") ? path : `library/${path}`;
+  return `${mirror.host}/${repo}${suffix}`;
+}
+
+function restoreMirrorChoice() {
+  const select = document.getElementById("deploy-mirror");
+  const saved = localStorage.getItem(MIRROR_KEY);
+  select.value = MIRRORS.some((item) => item.id === saved) ? saved : "1ms";
+}
+
+function updateMirrorPreview() {
+  const image = document.getElementById("deploy-image").value.trim();
+  const mirrorId = document.getElementById("deploy-mirror").value;
+  const node = document.getElementById("deploy-mirror-preview");
+  if (!image) {
+    node.textContent = "Docker Hub 上的短名字会改成所选镜像源的地址，上次的选择会记住。";
+    return;
+  }
+  const resolved = applyMirror(image, mirrorId);
+  node.textContent = `实际使用 ${resolved}`;
+}
+
+function fillMirrorSelect() {
+  const select = document.getElementById("deploy-mirror");
+  select.replaceChildren(
+    ...MIRRORS.map((item) => el("option", { value: item.id }, [item.host ? `${item.label} · ${item.host}` : item.label])),
+  );
+  restoreMirrorChoice();
+  updateMirrorPreview();
+}
+
+function clearDeployForm() {
+  document.getElementById("deploy-image").value = "";
+  document.getElementById("deploy-name").value = "";
+  document.getElementById("deploy-restart").value = "unless-stopped";
+  document.getElementById("deploy-pull").checked = false;
+  document.getElementById("deploy-command").value = "";
+  restoreMirrorChoice();
+  replaceRows("deploy-ports", [], addPortRow);
+  replaceRows("deploy-env", [], addEnvRow);
+  replaceRows("deploy-volumes", [], addVolumeRow);
+  showDeployError("");
+  hideDeployProgress();
+  updateMirrorPreview();
+}
+
+function fillDeployForm(spec) {
+  clearDeployForm();
+  document.getElementById("deploy-image").value = spec.image || "";
+  document.getElementById("deploy-name").value = spec.name || "";
+  if ([...document.getElementById("deploy-restart").options].some((option) => option.value === spec.restart)) {
+    document.getElementById("deploy-restart").value = spec.restart;
+  }
+  document.getElementById("deploy-command").value = spec.command || "";
+  const matched = MIRRORS.find((item) => item.host && splitImageRef(spec.image || "").registry === item.host);
+  if (matched) document.getElementById("deploy-mirror").value = matched.id;
+  updateMirrorPreview();
+  replaceRows("deploy-ports", spec.ports || [], addPortRow);
+  replaceRows("deploy-env", spec.env || [], addEnvRow);
+  replaceRows("deploy-volumes", (spec.volumes || []).map((item) => ({ source: item.source, target: item.target })), addVolumeRow);
 }
 
 function showDeployError(message) {
@@ -636,6 +952,7 @@ function collectDeploy() {
       name,
       restart: document.getElementById("deploy-restart").value,
       pull: document.getElementById("deploy-pull").checked,
+      mirror: document.getElementById("deploy-mirror").value,
       ports,
       env,
       volumes,
@@ -650,6 +967,13 @@ document.getElementById("refresh-btn").addEventListener("click", () => {
 });
 
 document.getElementById("deploy-open").addEventListener("click", () => openDeploy());
+
+document.getElementById("deploy-mirror").addEventListener("change", () => {
+  localStorage.setItem(MIRROR_KEY, document.getElementById("deploy-mirror").value);
+  updateMirrorPreview();
+});
+
+document.getElementById("deploy-image").addEventListener("input", updateMirrorPreview);
 
 document.querySelector(".tabs").addEventListener("click", (event) => {
   const button = event.target.closest("[data-tab]");
@@ -669,6 +993,34 @@ document.getElementById("deploy").addEventListener("click", (event) => {
   if (remove) remove.closest(".pair").remove();
 });
 
+async function readDeployStream(response) {
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.error || "部署没有完成");
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let donePayload = null;
+  while (true) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    buffer += decoder.decode(chunk.value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const event = JSON.parse(line);
+      if (event.event === "error") throw new Error(event.message || "部署没有完成");
+      if (event.event === "done") donePayload = event;
+      const percent = Number.isInteger(event.percent) ? event.percent : null;
+      if (event.message) showDeployProgress(event.message, percent);
+    }
+  }
+  if (!donePayload) throw new Error("部署没有完成");
+  return donePayload;
+}
+
 document.getElementById("deploy").addEventListener("submit", async (event) => {
   event.preventDefault();
   const collected = collectDeploy();
@@ -676,18 +1028,32 @@ document.getElementById("deploy").addEventListener("submit", async (event) => {
     showDeployError(collected.error);
     return;
   }
+  const existing = (state.snapshot?.containers || []).find((item) => item.name === collected.body.name);
+  if (existing) {
+    const accepted = await confirmBox(
+      `替换容器 ${collected.body.name}`,
+      "会先停止并删除同名容器，再用这张表单重新创建。命名数据卷会保留。",
+      "替换并启动",
+    );
+    if (!accepted) return;
+    collected.body.replace = true;
+    state.quietIds.add(existing.id);
+    state.quietNames.add(existing.name);
+  }
   const submit = document.getElementById("deploy-submit");
   submit.disabled = true;
   submit.textContent = collected.body.pull ? "正在拉取并部署…" : "正在部署…";
   showDeployError("");
+  showDeployProgress(collected.body.pull ? "正在拉取镜像…" : "正在启动容器…", null);
   try {
-    await api("/api/deploy", {
+    const response = await fetch("/api/deploy", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Docker-UI": "1" },
       body: JSON.stringify(collected.body),
     });
+    await readDeployStream(response);
     toast(`${collected.body.name} 已部署`);
-    document.getElementById("deploy-name").value = "";
+    clearDeployForm();
     setTab("containers");
     await loadSnapshot();
     loadStats();
@@ -696,6 +1062,7 @@ document.getElementById("deploy").addEventListener("submit", async (event) => {
   } finally {
     submit.disabled = false;
     submit.textContent = "部署并启动";
+    if (document.getElementById("deploy-error").hidden) hideDeployProgress();
   }
 });
 
@@ -720,9 +1087,58 @@ listEl.addEventListener("click", (event) => {
   if (action === "logs") openLogs(id);
   else if (action === "detail") openDetail(id);
   else if (action === "remove-image") removeImage(id);
+  else if (action === "remove-volume") removeVolume(id);
   else if (action === "deploy-image") openDeploy(imageRef(imageById(id)));
   else runAction(action, id);
 });
+
+async function removeVolume(name) {
+  const volume = state.volumes.find((item) => item.name === name);
+  const label = volume?.anonymous ? `${name.slice(0, 12)}…` : name;
+  const accepted = await confirmBox(`删除数据卷 ${label}`, "删除后，卷里的数据找不回来。", "删除");
+  if (!accepted) return;
+  state.pending.set(name, "remove-volume");
+  render();
+  try {
+    await api(`/api/volumes/${encodeURIComponent(name)}/remove`, { method: "POST" });
+    toast(`${label} 已删除`);
+    await loadVolumes(false);
+    await loadSnapshot();
+  } catch (error) {
+    toast(shortText(error.message), "bad");
+  } finally {
+    state.pending.delete(name);
+    render();
+  }
+}
+
+document.getElementById("detail-redeploy").addEventListener("click", async () => {
+  const id = state.detailId;
+  if (!id) return;
+  const button = document.getElementById("detail-redeploy");
+  button.disabled = true;
+  try {
+    const spec = await api(`/api/containers/${id}/spec`);
+    document.getElementById("detail-dialog").close();
+    fillDeployForm(spec);
+    setTab("deploy");
+    document.getElementById("deploy-name").focus();
+  } catch (error) {
+    toast(shortText(error.message), "bad");
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.getElementById("alerts").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-dismiss]");
+  if (!button) return;
+  state.alerts = state.alerts.filter((item) => item.key !== button.dataset.dismiss);
+  persistWatch();
+  renderAlerts();
+});
+
+document.getElementById("logs-dialog").addEventListener("close", stopLogFollow);
 
 document.getElementById("logs-refresh").addEventListener("click", () => {
   if (state.logsId) loadLogs(state.logsId);
@@ -744,9 +1160,18 @@ for (const dialog of document.querySelectorAll("dialog")) {
   });
 }
 
+fillMirrorSelect();
 addPortRow();
 addEnvRow();
 addVolumeRow();
+try {
+  state.knownStates = JSON.parse(sessionStorage.getItem(STATE_KEY) || "null");
+  state.alerts = JSON.parse(sessionStorage.getItem(ALERT_KEY) || "[]");
+} catch {
+  state.knownStates = null;
+  state.alerts = [];
+}
+renderAlerts();
 loadSnapshot();
 loadStats();
 setInterval(loadSnapshot, 5000);

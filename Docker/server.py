@@ -1,7 +1,7 @@
 """本机 WSL Docker 管理台。
 
 只监听 127.0.0.1，通过 wsl.exe 调用指定发行版里的 docker。
-启动：python server.py
+启动：uv run python server.py
 浏览器打开 http://127.0.0.1:8787
 """
 
@@ -13,9 +13,10 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -44,8 +45,10 @@ CONTAINER_ACTION = re.compile(
     r"^/api/containers/([a-fA-F0-9]{12,64})/(start|stop|restart|remove)$"
 )
 CONTAINER_LOGS = re.compile(r"^/api/containers/([a-fA-F0-9]{12,64})/logs$")
+CONTAINER_SPEC = re.compile(r"^/api/containers/([a-fA-F0-9]{12,64})/spec$")
 CONTAINER_ITEM = re.compile(r"^/api/containers/([a-fA-F0-9]{12,64})$")
 IMAGE_REMOVE = re.compile(r"^/api/images/([a-fA-F0-9]{12,64})/remove$")
+VOLUME_REMOVE = re.compile(r"^/api/volumes/([A-Za-z0-9][A-Za-z0-9_.-]{0,127})/remove$")
 
 ACTION_ARGS = {
     "start": ["start"],
@@ -153,17 +156,20 @@ def container_logs(container_id: str, tail: int) -> dict:
     return {"text": text}
 
 
-def container_inspect(container_id: str) -> dict:
+def load_inspect(container_id: str) -> dict:
     code, stdout, stderr = docker(["inspect", container_id], timeout=20)
     if code != 0:
         message = (stderr or stdout).strip() or "找不到这个容器"
         raise DockerError(message, 404)
     try:
         payload = json.loads(stdout)
-        data = payload[0]
+        return payload[0]
     except (json.JSONDecodeError, IndexError, TypeError) as exc:
         raise DockerError("无法解析容器详情。", 502) from exc
 
+
+def container_inspect(container_id: str) -> dict:
+    data = load_inspect(container_id)
     state = data.get("State") or {}
     config = data.get("Config") or {}
     host = data.get("HostConfig") or {}
@@ -197,8 +203,143 @@ def container_inspect(container_id: str) -> dict:
     }
 
 
+SKIPPED_ENV = {"PATH", "HOSTNAME", "HOME", "GOSU_VERSION", "LANG", "LC_ALL"}
+PULL_STATUS = {
+    "Pulling fs layer": "准备下载层",
+    "Waiting": "等待下载",
+    "Downloading": "正在下载",
+    "Verifying Checksum": "正在校验",
+    "Download complete": "层已下载",
+    "Extracting": "正在解压",
+    "Pull complete": "层已完成",
+    "Already exists": "层已存在",
+}
+
+
+def container_spec(container_id: str) -> dict:
+    data = load_inspect(container_id)
+    config = data.get("Config") or {}
+    host = data.get("HostConfig") or {}
+    ports = []
+    seen_ports = set()
+    for container_port, bindings in (host.get("PortBindings") or {}).items():
+        port_text, _, protocol = container_port.partition("/")
+        protocol = protocol or "tcp"
+        for binding in bindings or []:
+            host_port = str(binding.get("HostPort") or "")
+            if not host_port.isdigit() or not port_text.isdigit():
+                continue
+            key = (int(host_port), protocol)
+            if key in seen_ports:
+                continue
+            seen_ports.add(key)
+            ports.append({"host": int(host_port), "container": int(port_text), "protocol": protocol})
+    env = []
+    for item in config.get("Env") or []:
+        if not isinstance(item, str) or "=" not in item:
+            continue
+        key, value = item.split("=", 1)
+        if key in SKIPPED_ENV or not ENV_KEY_RE.fullmatch(key):
+            continue
+        env.append({"key": key, "value": value})
+    volumes = []
+    for mount in data.get("Mounts") or []:
+        source = mount.get("Name") if mount.get("Type") == "volume" else mount.get("Source")
+        target = mount.get("Destination") or ""
+        if source and target:
+            volumes.append({"source": source, "target": target})
+    command = config.get("Cmd") or []
+    restart = (host.get("RestartPolicy") or {}).get("Name") or "no"
+    if restart not in RESTARTS:
+        restart = "no"
+    return {
+        "image": config.get("Image") or "",
+        "name": (data.get("Name") or "").lstrip("/"),
+        "restart": restart,
+        "ports": ports,
+        "env": env,
+        "volumes": volumes,
+        "command": " ".join(shlex.quote(part) for part in command) if command else "",
+    }
+
+
+def format_bytes(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} B"
+
+
+def list_volumes() -> dict:
+    code, stdout, stderr = run_wsl(
+        ["curl", "-sf", "--unix-socket", "/var/run/docker.sock", "http://localhost/system/df"],
+        timeout=40,
+    )
+    if code != 0:
+        message = (stderr or stdout).strip() or "无法读取数据卷"
+        raise DockerError(message, 503)
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise DockerError("无法解析数据卷信息。", 502) from exc
+    used_by: dict[str, list[dict]] = {}
+    for container in data.get("Containers") or []:
+        names = container.get("Names") or []
+        raw_name = names[0] if isinstance(names, list) and names else names
+        container_name = str(raw_name or "").lstrip("/")
+        container_id = str(container.get("Id") or "")[:12]
+        for mount in container.get("Mounts") or []:
+            if mount.get("Type") != "volume":
+                continue
+            used_by.setdefault(mount.get("Name") or "", []).append(
+                {
+                    "id": container_id,
+                    "name": container_name,
+                    "destination": mount.get("Destination") or "",
+                }
+            )
+    volumes = []
+    for volume in data.get("Volumes") or []:
+        usage = volume.get("UsageData") or {}
+        name = volume.get("Name") or ""
+        containers = used_by.get(name) or []
+        size = int(usage.get("Size") or 0)
+        ref_count = int(usage.get("RefCount") or 0)
+        volumes.append(
+            {
+                "name": name,
+                "driver": volume.get("Driver") or "",
+                "size": format_bytes(size),
+                "sizeBytes": size,
+                "anonymous": "com.docker.volume.anonymous" in (volume.get("Labels") or {}),
+                "inUse": bool(ref_count or containers),
+                "containers": containers,
+            }
+        )
+    volumes.sort(key=lambda item: (item["inUse"], -item["sizeBytes"], item["name"]))
+    return {"volumes": volumes}
+
+
 RESTARTS = {"no", "always", "unless-stopped", "on-failure"}
 IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$")
+MIRRORS = (
+    {"id": "1ms", "label": "毫秒镜像", "host": "docker.1ms.run"},
+    {"id": "1panel", "label": "1Panel", "host": "docker.1panel.live"},
+    {"id": "daocloud", "label": "DaoCloud", "host": "docker.m.daocloud.io"},
+    {"id": "xuanyuan", "label": "轩辕镜像", "host": "docker.xuanyuan.me"},
+    {"id": "rat", "label": "耗子面板", "host": "hub.rat.dev"},
+    {"id": "hub", "label": "Docker Hub（官方）", "host": ""},
+)
+MIRROR_BY_ID = {item["id"]: item for item in MIRRORS}
+MIRROR_HOSTS = {item["host"] for item in MIRRORS if item["host"]}
+OFFICIAL_REGISTRIES = {
+    "docker.io",
+    "index.docker.io",
+    "registry-1.docker.io",
+    "registry.hub.docker.com",
+}
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 VOLUME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
@@ -321,12 +462,68 @@ def parse_deploy(body: bytes) -> dict:
         "env": parse_env(payload.get("env") or []),
         "volumes": parse_volumes(payload.get("volumes") or []),
         "command": parse_command(payload.get("command") or ""),
+        "replace": bool(payload.get("replace")),
+        "mirror": parse_mirror(payload.get("mirror")),
     }
 
 
-def deploy_container(spec: dict) -> dict:
-    if spec["pull"]:
-        mutate(["pull", spec["image"]], 180)
+def parse_mirror(value) -> str:
+    mirror_id = value if isinstance(value, str) and value else "1ms"
+    if mirror_id not in MIRROR_BY_ID:
+        raise DockerError("镜像源不正确", 400)
+    return mirror_id
+
+
+def split_registry(image: str) -> tuple[str, str, str]:
+    suffix = ""
+    name = image
+    slash = name.rfind("/")
+    tail = name[slash + 1 :]
+    if ":" in tail:
+        name, tag = name.rsplit(":", 1)
+        suffix = f":{tag}"
+    head, sep, rest = name.partition("/")
+    if sep and ("." in head or ":" in head or head == "localhost"):
+        return head, rest, suffix
+    return "", name, suffix
+
+
+def apply_mirror(image: str, mirror_id: str) -> str:
+    mirror = MIRROR_BY_ID.get(mirror_id)
+    if mirror is None:
+        raise DockerError("镜像源不正确", 400)
+    registry, path, suffix = split_registry(image)
+    if registry and registry not in OFFICIAL_REGISTRIES and registry not in MIRROR_HOSTS:
+        return image
+    if not path or ".." in path:
+        raise DockerError("镜像名不正确", 400)
+    host = mirror["host"]
+    if host:
+        if "/" not in path:
+            path = f"library/{path}"
+        resolved = f"{host}/{path}{suffix}"
+    else:
+        if path.startswith("library/"):
+            path = path[len("library/") :]
+        resolved = f"{path}{suffix}"
+    if not IMAGE_RE.fullmatch(resolved) or ".." in resolved:
+        raise DockerError("镜像名不正确", 400)
+    return resolved
+
+
+def split_image(image: str) -> tuple[str, str]:
+    if "@" in image:
+        name, _digest = image.split("@", 1)
+        return name, ""
+    slash = image.rfind("/")
+    tail = image[slash + 1 :]
+    if ":" in tail:
+        name, tag = image.rsplit(":", 1)
+        return name, tag
+    return image, "latest"
+
+
+def deploy_run_args(spec: dict) -> list[str]:
     args = ["run", "-d", "--name", spec["name"], "--restart", spec["restart"]]
     for port in spec["ports"]:
         args.extend(["-p", f"{port['host']}:{port['container']}/{port['protocol']}"])
@@ -336,9 +533,119 @@ def deploy_container(spec: dict) -> dict:
         args.extend(["-v", f"{volume['source']}:{volume['target']}"])
     args.append(spec["image"])
     args.extend(spec["command"])
+    return args
+
+
+def stream_pull(image: str, emit) -> None:
+    name, tag = split_image(image)
+    query = {"fromImage": name}
+    if tag:
+        query["tag"] = tag
+    url = "http://localhost/images/create?" + urlencode(query)
+    proc = subprocess.Popen(
+        [
+            "wsl.exe",
+            "-d",
+            CONFIG["distro"],
+            "--",
+            "curl",
+            "-sN",
+            "--max-time",
+            "600",
+            "--unix-socket",
+            "/var/run/docker.sock",
+            "-X",
+            "POST",
+            url,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    layers: dict[str, dict] = {}
+    last_emit = 0.0
+    last_message = ""
+    code = 1
+    try:
+        assert proc.stdout is not None
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            text = decode(line).strip()
+            if not text.startswith("{"):
+                continue
+            try:
+                event = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if event.get("error"):
+                detail = event.get("errorDetail") or {}
+                raise DockerError(str(detail.get("message") or event["error"]), 400)
+            layer = str(event.get("id") or "")
+            status = str(event.get("status") or "")
+            detail = event.get("progressDetail") or {}
+            if layer:
+                item = layers.setdefault(layer, {"current": 0, "total": 0, "status": ""})
+                if detail.get("total"):
+                    item["total"] = int(detail.get("total") or 0)
+                if detail.get("current") is not None:
+                    item["current"] = int(detail.get("current") or 0)
+                if status:
+                    item["status"] = status
+                if status in {"Download complete", "Pull complete", "Already exists"} and item["total"]:
+                    item["current"] = max(item["current"], item["total"])
+            current = sum(item["current"] for item in layers.values())
+            total = sum(item["total"] for item in layers.values())
+            complete = sum(
+                1
+                for item in layers.values()
+                if item["status"] in {"Download complete", "Pull complete", "Already exists"}
+            )
+            message = PULL_STATUS.get(status, status or "正在拉取镜像")
+            now = time.monotonic()
+            if message == last_message and now - last_emit < 0.3:
+                continue
+            last_emit = now
+            last_message = message
+            payload = {
+                "event": "progress",
+                "message": message,
+                "layers": len(layers),
+                "complete": complete,
+            }
+            if total:
+                payload["percent"] = int(current * 100 / total)
+            emit(payload)
+        code = proc.wait(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    error_text = decode(proc.stderr.read()).strip() if proc.stderr else ""
+    if code != 0:
+        raise DockerError(error_text or "拉取镜像失败", 400)
+
+
+def run_deploy(spec: dict, emit) -> dict:
+    resolved = apply_mirror(spec["image"], spec["mirror"])
+    if resolved != spec["image"]:
+        label = MIRROR_BY_ID[spec["mirror"]]["label"]
+        emit({"event": "status", "message": f"使用{label}：{resolved}"})
+    spec["image"] = resolved
+    if spec["replace"]:
+        emit({"event": "status", "message": f"正在停止并删除 {spec['name']}"})
+        code, stdout, stderr = docker(["rm", "-f", spec["name"]], 40)
+        combined = f"{stderr}\n{stdout}".lower()
+        if code != 0 and "no such container" not in combined:
+            raise DockerError((stderr or stdout).strip() or "无法删除原容器", 400)
+    if spec["pull"]:
+        emit({"event": "status", "message": f"正在拉取 {spec['image']}"})
+        stream_pull(spec["image"], emit)
+    emit({"event": "status", "message": f"正在启动 {spec['name']}"})
     print(f"部署 {spec['name']} <- {spec['image']}", flush=True)
-    result = mutate(args, 120)
-    return {"ok": True, "name": spec["name"], "id": result["output"]}
+    result = mutate(deploy_run_args(spec), 120)
+    return {"event": "done", "ok": True, "name": spec["name"], "id": result["output"]}
 
 
 def mutate(args: list[str], timeout: int) -> dict:
@@ -346,7 +653,7 @@ def mutate(args: list[str], timeout: int) -> dict:
     if code != 0:
         message = (stderr or stdout).strip() or f"Docker 退出码 {code}"
         lowered = message.lower()
-        status = 409 if any(token in lowered for token in ("conflict", "is using", "being used")) else 400
+        status = 409 if any(token in lowered for token in ("conflict", "is using", "being used", "in use")) else 400
         raise DockerError(message, status)
     return {"ok": True, "output": stdout.strip()}
 
@@ -451,10 +758,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/stats":
             self.send_json(200, stats())
             return
+        if path == "/api/volumes":
+            self.send_json(200, list_volumes())
+            return
         logs_match = CONTAINER_LOGS.match(path)
         if logs_match:
             tail = clamp_tail(parse_qs(parsed.query).get("tail", [None])[0])
             self.send_json(200, container_logs(logs_match.group(1), tail))
+            return
+        spec_match = CONTAINER_SPEC.match(path)
+        if spec_match:
+            self.send_json(200, container_spec(spec_match.group(1)))
             return
         item_match = CONTAINER_ITEM.match(path)
         if item_match:
@@ -468,7 +782,7 @@ class Handler(BaseHTTPRequestHandler):
     def route_post(self, body: bytes) -> None:
         path = urlparse(self.path).path
         if path == "/api/deploy":
-            self.send_json(200, deploy_container(parse_deploy(body)))
+            self.stream_deploy(parse_deploy(body))
             return
         action_match = CONTAINER_ACTION.match(path)
         if action_match:
@@ -480,7 +794,42 @@ class Handler(BaseHTTPRequestHandler):
         if image_match:
             self.send_json(200, mutate(["rmi", image_match.group(1)], 60))
             return
+        volume_match = VOLUME_REMOVE.match(path)
+        if volume_match:
+            self.send_json(200, mutate(["volume", "rm", volume_match.group(1)], 40))
+            return
         self.send_json(404, {"error": "没有这个操作"})
+
+    def stream_deploy(self, spec: dict) -> None:
+        self.protocol_version = "HTTP/1.1"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+        def emit(payload: dict) -> None:
+            data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+            self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+            self.wfile.flush()
+
+        try:
+            emit(run_deploy(spec, emit))
+        except DockerError as exc:
+            emit({"event": "error", "message": str(exc)})
+        except (BrokenPipeError, ConnectionAbortedError):
+            return
+        except Exception as exc:
+            print(f"部署失败: {exc}", file=sys.stderr)
+            try:
+                emit({"event": "error", "message": "部署没有完成"})
+            except (BrokenPipeError, ConnectionAbortedError):
+                return
+        try:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionAbortedError):
+            pass
 
     def read_body(self) -> bytes | None:
         try:
